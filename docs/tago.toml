@@ -1,0 +1,10 @@
+title       = "nasaneo"
+baseURL     = "https://nasaneo-cli.tamnd.com/"
+description = "NASA near-Earth object catalog"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/nasaneo-cli"
