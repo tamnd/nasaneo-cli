@@ -1,77 +1,82 @@
+// Package nasaneo exposes the NASA NeoWs near-Earth object API as a kit Domain driver.
+//
+// A multi-domain host (ant) enables it with a single blank import:
+//
+//	import _ "github.com/tamnd/nasaneo-cli/nasaneo"
+//
+// The same Domain also builds the standalone neo binary (see cli.NewApp).
 package nasaneo
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"fmt"
+	"strconv"
+	"time"
 
 	"github.com/tamnd/any-cli/kit"
-	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes nasaneo as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/nasaneo-cli/nasaneo"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// nasaneo:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone nasaneo binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the nasaneo driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the nasaneo driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "nasaneo",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
-			Binary: "nasaneo",
+			Binary: "neo",
 			Short:  "NASA near-Earth object catalog",
-			Long: `NASA near-Earth object catalog
+			Long: `neo queries NASA's NeoWs API for near-Earth asteroids including diameter estimates,
+close approach distances, velocity, and hazard classification.
 
-nasaneo reads public nasaneo data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+Uses DEMO_KEY by default (30 req/hr). Set --key for higher limits (register at api.nasa.gov).`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/nasaneo-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `nasaneo page` and
-	// `ant get nasaneo://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "feed",
+		Group:   "read",
+		List:    true,
+		Summary: "List near-Earth objects for a date range (max 7 days)",
+	}, feedOp)
 
-	// List op: members of a page, the home of `nasaneo links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// nasaneo://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "get",
+		Group:   "read",
+		Single:  true,
+		Summary: "Get a single NEO by NASA asteroid ID",
+		Args:    []kit.Arg{{Name: "id", Help: "NASA asteroid ID (e.g. 3542519)"}},
+	}, getOp)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "browse",
+		Group:   "read",
+		List:    true,
+		Summary: "Browse the full NEO catalog",
+	}, browseOp)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "stats",
+		Group:   "read",
+		Single:  true,
+		Summary: "Get total NEO database counts",
+	}, statsOp)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the NeoWs client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +87,132 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type feedInput struct {
+	Start  string  `kit:"flag" help:"start date (YYYY-MM-DD)"`
+	End    string  `kit:"flag" help:"end date (YYYY-MM-DD)"`
+	Key    string  `kit:"flag" help:"NASA API key" default:"DEMO_KEY"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+func (f feedInput) client() *Client {
+	if f.Key != "" && f.Key != "DEMO_KEY" {
+		f.Client.cfg.APIKey = f.Key
+	}
+	return f.Client
+}
+
+type getInput struct {
+	ID     string  `kit:"arg" help:"NASA asteroid ID (e.g. 3542519)"`
+	Key    string  `kit:"flag" help:"NASA API key" default:"DEMO_KEY"`
 	Client *Client `kit:"inject"`
+}
+
+func (g getInput) client() *Client {
+	if g.Key != "" && g.Key != "DEMO_KEY" {
+		g.Client.cfg.APIKey = g.Key
+	}
+	return g.Client
+}
+
+type browseInput struct {
+	Page   int     `kit:"flag" help:"page number (0-indexed)" default:"0"`
+	Size   int     `kit:"flag" help:"page size (max 20)" default:"20"`
+	Key    string  `kit:"flag" help:"NASA API key" default:"DEMO_KEY"`
+	Client *Client `kit:"inject"`
+}
+
+func (b browseInput) client() *Client {
+	if b.Key != "" && b.Key != "DEMO_KEY" {
+		b.Client.cfg.APIKey = b.Key
+	}
+	return b.Client
+}
+
+type statsInput struct {
+	Key    string  `kit:"flag" help:"NASA API key" default:"DEMO_KEY"`
+	Client *Client `kit:"inject"`
+}
+
+func (s statsInput) client() *Client {
+	if s.Key != "" && s.Key != "DEMO_KEY" {
+		s.Client.cfg.APIKey = s.Key
+	}
+	return s.Client
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
+func feedOp(ctx context.Context, in feedInput, emit func(NEO) error) error {
+	start := in.Start
+	if start == "" {
+		start = time.Now().Format("2006-01-02")
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
+	end := in.End
+	if end == "" {
+		end = time.Now().AddDate(0, 0, 1).Format("2006-01-02")
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	neos, err := in.client().Feed(ctx, start, end)
+	if err != nil {
+		return err
+	}
+	for _, neo := range neos {
+		if err := emit(neo); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full nasaneo.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized nasaneo reference: %q", input)
+func getOp(ctx context.Context, in getInput, emit func(*NEO) error) error {
+	neo, err := in.client().Get(ctx, in.ID)
+	if err != nil {
+		return err
 	}
-	return "page", id, nil
+	return emit(neo)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("nasaneo has no resource type %q", uriType)
+func browseOp(ctx context.Context, in browseInput, emit func(NEO) error) error {
+	size := in.Size
+	if size <= 0 {
+		size = 20
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	neos, err := in.client().Browse(ctx, in.Page, size)
+	if err != nil {
+		return err
+	}
+	for _, neo := range neos {
+		if err := emit(neo); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+func statsOp(ctx context.Context, in statsInput, emit func(*Stats) error) error {
+	stats, err := in.client().Stats(ctx)
+	if err != nil {
+		return err
 	}
-	return strings.Trim(input, "/")
+	return emit(stats)
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
+// Classify turns any input into the canonical (type, id).
+func (Domain) Classify(input string) (string, string, error) {
+	// If input looks like a numeric ID, classify as neo
+	if _, err := strconv.ParseInt(input, 10, 64); err == nil {
+		return "neo", input, nil
+	}
+	return "neo", input, nil
+}
+
+// Locate returns the NASA JPL URL for a NEO by ID.
+func (Domain) Locate(t, id string) (string, error) {
+	return fmt.Sprintf("https://ssd.jpl.nasa.gov/tools/sbdb_lookup.html#/?sstr=%s", id), nil
 }

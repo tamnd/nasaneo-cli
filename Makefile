@@ -1,6 +1,6 @@
 # Build into bin/ (gitignored) so the binary never collides with the nasaneo/
 # source package at the repo root.
-BINARY  := bin/nasaneo
+BINARY  := bin/neo
 PKG     := ./cmd/nasaneo
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
